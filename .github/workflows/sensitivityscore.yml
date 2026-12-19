@@ -24,7 +24,14 @@ on:
     # весь планировщик на проде вместе с профилем sensitivityscore. «Правка
     # апстрима не наша забота» верно только для кода, которого нет в бинаре.
     # Доки и хелм релиз по-прежнему не порождают.
+    #
+    # go.mod и go.sum — тоже входы бинаря (19.12.2026): обновление
+    # зависимостей 30127f10, закрывшее семь уязвимостей, не породило ни
+    # проверки, ни релиза, и исправление плагина перед ним осталось без образа.
     paths:
+      - "go.mod"
+      - "go.sum"
+      - "hack/govulncheck.sh"
       - "pkg/sensitivityscore/**"
       - "pkg/trimaran/**"
       - "sensitivityscore.mk"
@@ -34,6 +41,9 @@ on:
       - ".github/workflows/sensitivityscore.yml"
   pull_request:
     paths:
+      - "go.mod"
+      - "go.sum"
+      - "hack/govulncheck.sh"
       - "pkg/sensitivityscore/**"
       - "pkg/trimaran/**"
       - "sensitivityscore.mk"
