@@ -72,11 +72,8 @@ func (r *redisMetricsSource) loadAll(ctx context.Context) (nodeMetrics, error) {
 		if err != nil {
 			return nil, fmt.Errorf("HGETALL %s: %w", key, err)
 		}
-		out[nodeName] = nodePressure{
-			LLC:  parsePressureField(fields["llc_miss_rate"]) * 100,
-			NUMA: parsePressureField(fields["numa_remote_ratio"]) * 100,
-			Net:  parsePressureField(fields["net_pressure"]) * 100,
-			IO:   parsePressureField(fields["io_pressure"]) * 100,
+		if p, ok := pressureFromFields(fields); ok {
+			out[nodeName] = p
 		}
 	}
 	if err := iter.Err(); err != nil {
@@ -84,6 +81,25 @@ func (r *redisMetricsSource) loadAll(ctx context.Context) (nodeMetrics, error) {
 	}
 
 	return out, nil
+}
+
+// pressureFromFields turns one node:metrics hash into a nodePressure.
+// ok=false for an empty hash: the key expired between SCAN and HGETALL (the
+// agent's TTL is 30s), and HGETALL of a missing key is an empty map, not an
+// error. Taking it as "all dimensions are 0" would give the node zero
+// pressure, i.e. the BEST score — precisely the node whose agent stopped
+// writing. Leaving it out makes Score() treat it as a node without fresh
+// metrics (neutral score).
+func pressureFromFields(fields map[string]string) (nodePressure, bool) {
+	if len(fields) == 0 {
+		return nodePressure{}, false
+	}
+	return nodePressure{
+		LLC:  parsePressureField(fields["llc_miss_rate"]) * 100,
+		NUMA: parsePressureField(fields["numa_remote_ratio"]) * 100,
+		Net:  parsePressureField(fields["net_pressure"]) * 100,
+		IO:   parsePressureField(fields["io_pressure"]) * 100,
+	}, true
 }
 
 // parsePressureField parses one Redis hash field as a float and clamps it to

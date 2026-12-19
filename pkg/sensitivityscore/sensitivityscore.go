@@ -84,6 +84,20 @@ var weightsFilePath = "/etc/sensitivity/weights.json"
 // refreshInterval - как часто перечитывать оба файла.
 const refreshInterval = 10 * time.Second
 
+// metricsMaxAge - сколько можно жить на последнем удачном чтении Redis. Равен
+// TTL ключей агента (30 с, metrics-agent/pkg/redisclient): пока Redis отвечает,
+// устаревшие узлы исчезают из кэша сами, по истечении ключа. Когда Redis не
+// отвечает, истекать нечему, и без этого предела плагин неограниченно долго
+// раскладывал бы поды по давлению на момент отказа.
+const metricsMaxAge = 30 * time.Second
+
+// metricsSource - откуда reloadMetrics берёт давление узлов (Redis; в тестах -
+// подставной источник).
+type metricsSource interface {
+	loadAll(ctx context.Context) (nodeMetrics, error)
+	Close() error
+}
+
 // nodePressure - "давление" на ноде по каждому измерению S, 0-100 на каждой
 // оси (100 = "на ноде уже интенсивная нагрузка именно по этому измерению").
 // Раньше был один float64 ("noise"); теперь по одному на LLC/NUMA/Net/IO,
@@ -216,13 +230,15 @@ func parseWeightDocument(data []byte) (scoreWeights, map[string]scoreWeights, er
 // сам никогда не делает сетевых вызовов — читает только кэш).
 type SensitivityScore struct {
 	handle     fwk.Handle
-	redis      *redisMetricsSource
+	redis      metricsSource
 	name       string
 	variantKey string
 
 	mu      sync.RWMutex
 	metrics nodeMetrics
-	weights scoreWeights
+	// Время последнего удачного чтения Redis, см. metricsMaxAge.
+	metricsAt time.Time
+	weights   scoreWeights
 	// Первая успешная загрузка весов логируется всегда, даже если веса
 	// совпали с дефолтными (см. reloadWeights).
 	weightsLogged bool
@@ -430,14 +446,34 @@ func (s *SensitivityScore) refreshLoop(ctx context.Context) {
 }
 
 func (s *SensitivityScore) reloadMetrics(ctx context.Context) {
-	m, err := s.redis.loadAll(ctx)
+	s.reloadMetricsAt(ctx, time.Now())
+}
+
+func (s *SensitivityScore) reloadMetricsAt(ctx context.Context, now time.Time) {
+	// Срок на чтение: цикл обновления не должен застревать на повторах
+	// клиента дольше одного своего шага.
+	loadCtx, cancel := context.WithTimeout(ctx, refreshInterval)
+	m, err := s.redis.loadAll(loadCtx)
+	cancel()
 	if err != nil {
 		klog.ErrorS(err, "failed to load node metrics from redis")
-		return // остаёмся на последних валидных метриках, не роняем плагин
+		// Короткий сбой переживаем на последних валидных метриках, плагин не
+		// роняем. Дольше metricsMaxAge они уже не «последние», а чужие: кэш
+		// очищается, и Score() отдаёт всем узлам нейтральную оценку - как
+		// узлу, чей агент перестал писать.
+		s.mu.Lock()
+		if len(s.metrics) > 0 && now.Sub(s.metricsAt) > metricsMaxAge {
+			klog.InfoS("node metrics are stale, dropping them: neutral scores until redis is back",
+				"age", now.Sub(s.metricsAt).Round(time.Second), "nodes", len(s.metrics))
+			s.metrics = make(nodeMetrics)
+		}
+		s.mu.Unlock()
+		return
 	}
 
 	s.mu.Lock()
 	s.metrics = m
+	s.metricsAt = now
 	s.mu.Unlock()
 }
 

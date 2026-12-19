@@ -18,10 +18,13 @@ package sensitivityscore
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/klog/v2"
 )
@@ -277,5 +280,58 @@ func TestVariantNames(t *testing.T) {
 	}
 	if got := (&SensitivityScore{}).Name(); got != Name {
 		t.Errorf("empty legacy name = %q, want %q", got, Name)
+	}
+}
+
+type fakeMetricsSource struct {
+	metrics nodeMetrics
+	err     error
+}
+
+func (f *fakeMetricsSource) loadAll(context.Context) (nodeMetrics, error) {
+	return f.metrics, f.err
+}
+func (f *fakeMetricsSource) Close() error { return nil }
+
+// Redis недоступен: короткий сбой плагин переживает на последних метриках, а
+// дольше metricsMaxAge не живёт на них - кэш очищается, и узлы получают
+// нейтральную оценку вместо раскладки по давлению на момент отказа.
+func TestReloadMetricsDropsStaleCacheWhenRedisStaysDown(t *testing.T) {
+	src := &fakeMetricsSource{metrics: nodeMetrics{"n1": {LLC: 80}}}
+	s := &SensitivityScore{redis: src, metrics: make(nodeMetrics)}
+	start := time.Unix(1_800_000_000, 0)
+
+	s.reloadMetricsAt(context.Background(), start)
+	if got := s.metrics["n1"].LLC; got != 80 {
+		t.Fatalf("после удачного чтения LLC=%v, ожидалось 80", got)
+	}
+
+	src.err = errors.New("redis: connection refused")
+	s.reloadMetricsAt(context.Background(), start.Add(metricsMaxAge))
+	if _, ok := s.metrics["n1"]; !ok {
+		t.Fatalf("короткий сбой Redis не должен очищать кэш")
+	}
+
+	s.reloadMetricsAt(context.Background(), start.Add(metricsMaxAge+time.Second))
+	if len(s.metrics) != 0 {
+		t.Fatalf("после %v без Redis кэш должен быть пуст, осталось %v", metricsMaxAge, s.metrics)
+	}
+
+	src.err = nil
+	s.reloadMetricsAt(context.Background(), start.Add(time.Hour))
+	if got := s.metrics["n1"].LLC; got != 80 {
+		t.Fatalf("после возврата Redis LLC=%v, ожидалось 80", got)
+	}
+}
+
+// Ключ узла истёк между SCAN и HGETALL: пустой хеш - это «метрик нет», а не
+// «давление ноль» (нулевое давление дало бы узлу лучшую оценку).
+func TestPressureFromFieldsSkipsExpiredKey(t *testing.T) {
+	if _, ok := pressureFromFields(map[string]string{}); ok {
+		t.Fatalf("пустой хеш принят за нулевое давление")
+	}
+	p, ok := pressureFromFields(map[string]string{"llc_miss_rate": "0.5", "io_pressure": "2"})
+	if !ok || p.LLC != 50 || p.IO != 100 || p.NUMA != 0 {
+		t.Fatalf("получено %+v, ok=%v", p, ok)
 	}
 }
