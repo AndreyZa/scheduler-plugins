@@ -283,14 +283,17 @@ func (s *SensitivityScore) Score(
 		// худшую сторону: выбор отдаётся нодам с известным давлением и
 		// остальным плагинам score-фазы.
 		neutral := (fwk.MinNodeScore + fwk.MaxNodeScore) / 2
-		klog.InfoS(s.Name()+".Score: no fresh metrics for node, neutral score",
+		klog.V(4).InfoS(s.Name()+".Score: no fresh metrics for node, neutral score",
 			"pod", pod.Name, "node", nodeName, "score", neutral)
 		return neutral, nil
 	}
 
 	score := interferenceScore(jobProfile, pressure, w)
 
-	klog.InfoS(s.Name()+".Score called",
+	// Уровень 4: строка пишется на каждую пару под x узел. На обычном уровне
+	// журнала она вытесняла из него всё остальное, включая строку о загрузке
+	// весов, которую ждёт предстартовая проверка серии.
+	klog.V(4).InfoS(s.Name()+".Score called",
 		"pod", pod.Name, "node", nodeName,
 		"jobProfile", jobProfile, "pressure", pressure, "score", score)
 
@@ -416,7 +419,7 @@ func newPlugin(ctx context.Context, _ runtime.Object, h fwk.Handle, name, varian
 
 	s := &SensitivityScore{
 		handle:     h,
-		redis:      newRedisMetricsSource(addr, os.Getenv(redisPasswordEnv)),
+		redis:      newRedisMetricsSource(addr, os.Getenv(redisPasswordEnv), os.Getenv(allowSyntheticEnv) == "true"),
 		name:       name,
 		variantKey: variant,
 		metrics:    make(nodeMetrics),

@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/redis/go-redis/v9"
+	"k8s.io/klog/v2"
 )
 
 // redisNodeMetricsKeyPrefix matches the agent's node:metrics:<node> hash
@@ -48,7 +49,26 @@ const redisNodeMetricsKeyPrefix = "node:metrics:"
 // score's dot product.
 type redisMetricsSource struct {
 	rdb *redis.Client
+
+	// allowSynthetic - принимать показания с пометкой syntheticApproximation
+	// как измеренные. По умолчанию нет, см. pressureFromFields.
+	allowSynthetic bool
+	// syntheticSkipped - сколько узлов отброшено за последнюю загрузку: в
+	// журнал пишется только смена этого числа, а не каждая загрузка.
+	syntheticSkipped int
 }
+
+const (
+	// approximationField - поле, которым агент помечает неизмеренные показания.
+	approximationField = "approximation"
+	// syntheticApproximation - агент не смог открыть аппаратные счётчики и
+	// пишет вместо LLC сгенерированные числа (режим для отладки конвейера на
+	// машине без PMU).
+	syntheticApproximation = "synthetic-devbox"
+	// allowSyntheticEnv - "true" возвращает прежнее поведение: синтетика
+	// участвует в оценке. Только для стендов, где измерять нечем.
+	allowSyntheticEnv = "SENSITIVITYSCORE_ALLOW_SYNTHETIC_METRICS"
+)
 
 // redisOptions собирает параметры подключения. Пустой пароль — подключение
 // без AUTH, как было до 19.12.2026. С паролем клиент входит пользователем
@@ -65,8 +85,11 @@ func redisOptions(addr, password string) *redis.Options {
 	return o
 }
 
-func newRedisMetricsSource(addr, password string) *redisMetricsSource {
-	return &redisMetricsSource{rdb: redis.NewClient(redisOptions(addr, password))}
+func newRedisMetricsSource(addr, password string, allowSynthetic bool) *redisMetricsSource {
+	return &redisMetricsSource{
+		rdb:            redis.NewClient(redisOptions(addr, password)),
+		allowSynthetic: allowSynthetic,
+	}
 }
 
 // loadAll scans all node:metrics:<node> keys and returns the parsed
@@ -74,6 +97,7 @@ func newRedisMetricsSource(addr, password string) *redisMetricsSource {
 // Redis's single-threaded command loop.
 func (r *redisMetricsSource) loadAll(ctx context.Context) (nodeMetrics, error) {
 	out := make(nodeMetrics)
+	var synthetic []string
 
 	iter := r.rdb.Scan(ctx, 0, redisNodeMetricsKeyPrefix+"*", 0).Iterator()
 	for iter.Next(ctx) {
@@ -87,7 +111,11 @@ func (r *redisMetricsSource) loadAll(ctx context.Context) (nodeMetrics, error) {
 		if err != nil {
 			return nil, fmt.Errorf("HGETALL %s: %w", key, err)
 		}
-		if p, ok := pressureFromFields(fields); ok {
+		p, ok, skipped := nodePressureFrom(fields, r.allowSynthetic)
+		if skipped {
+			synthetic = append(synthetic, nodeName)
+		}
+		if ok {
 			out[nodeName] = p
 		}
 	}
@@ -95,7 +123,32 @@ func (r *redisMetricsSource) loadAll(ctx context.Context) (nodeMetrics, error) {
 		return nil, fmt.Errorf("scan %s*: %w", redisNodeMetricsKeyPrefix, err)
 	}
 
+	if len(synthetic) != r.syntheticSkipped {
+		r.syntheticSkipped = len(synthetic)
+		klog.InfoS("nodes reporting synthetic metrics get a neutral score",
+			"count", len(synthetic), "nodes", synthetic, "override", allowSyntheticEnv+"=true")
+	}
+
 	return out, nil
+}
+
+// isSynthetic - показания узла не измерены, а сгенерированы агентом (см.
+// syntheticApproximation). Такой узел в оценку не идёт: его LLC - случайное
+// число, и учитывать его значило бы раскладывать поды по шуму, причём на
+// узле, где измерение как раз сломано. Отброшенный узел Score() видит как
+// узел без свежих метрик и ставит ему нейтральную оценку.
+func isSynthetic(fields map[string]string) bool {
+	return fields[approximationField] == syntheticApproximation
+}
+
+// nodePressureFrom решает судьбу одного хеша node:metrics: ok - узел идёт в
+// оценку с давлением p; skipped - узел отброшен именно как синтетический.
+func nodePressureFrom(fields map[string]string, allowSynthetic bool) (p nodePressure, ok, skipped bool) {
+	if isSynthetic(fields) && !allowSynthetic {
+		return nodePressure{}, false, true
+	}
+	p, ok = pressureFromFields(fields)
+	return p, ok, false
 }
 
 // pressureFromFields turns one node:metrics hash into a nodePressure.

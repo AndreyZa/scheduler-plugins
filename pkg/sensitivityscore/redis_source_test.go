@@ -34,3 +34,29 @@ func TestRedisOptions(t *testing.T) {
 		}
 	}
 }
+
+// A node whose agent fell back to generated LLC values must not be scored as
+// if it were measured: it is left out (neutral score), unless the stand
+// explicitly opts in. Other approximation tags describe real measurements.
+func TestNodePressureFromSkipsSyntheticMetrics(t *testing.T) {
+	measured := map[string]string{"llc_miss_rate": "0.5", "io_pressure": "0.25"}
+	synthetic := map[string]string{"llc_miss_rate": "0.5", "io_pressure": "0.25", "approximation": "synthetic-devbox"}
+	hostSide := map[string]string{"llc_miss_rate": "0.5", "approximation": "host-side"}
+
+	if p, ok, skipped := nodePressureFrom(measured, false); !ok || skipped || p.LLC != 50 || p.IO != 25 {
+		t.Errorf("measured: p=%+v ok=%v skipped=%v", p, ok, skipped)
+	}
+	if _, ok, skipped := nodePressureFrom(synthetic, false); ok || !skipped {
+		t.Errorf("synthetic metrics were scored as measured: ok=%v skipped=%v", ok, skipped)
+	}
+	if p, ok, skipped := nodePressureFrom(synthetic, true); !ok || skipped || p.LLC != 50 {
+		t.Errorf("opt-in must keep synthetic metrics: p=%+v ok=%v skipped=%v", p, ok, skipped)
+	}
+	if _, ok, skipped := nodePressureFrom(hostSide, false); !ok || skipped {
+		t.Errorf("host-side approximation is a measurement: ok=%v skipped=%v", ok, skipped)
+	}
+	// An expired key is "no metrics", not "synthetic".
+	if _, ok, skipped := nodePressureFrom(map[string]string{}, false); ok || skipped {
+		t.Errorf("empty hash: ok=%v skipped=%v", ok, skipped)
+	}
+}
