@@ -50,8 +50,23 @@ type redisMetricsSource struct {
 	rdb *redis.Client
 }
 
-func newRedisMetricsSource(addr string) *redisMetricsSource {
-	return &redisMetricsSource{rdb: redis.NewClient(&redis.Options{Addr: addr})}
+// redisOptions собирает параметры подключения. Пустой пароль — подключение
+// без AUTH, как было до 19.12.2026. С паролем клиент входит пользователем
+// default явно: такой вход Redis принимает и пока пароль на сервере не
+// включён (у default без пароля подходит любой), поэтому планировщик
+// выкатывают раньше, чем закрывают Redis, и без простоя. Перевод строки в
+// конце (Secret, записанный через echo) отбрасывается.
+func redisOptions(addr, password string) *redis.Options {
+	o := &redis.Options{Addr: addr}
+	if password = strings.TrimRight(password, "\r\n"); password != "" {
+		o.Username = "default"
+		o.Password = password
+	}
+	return o
+}
+
+func newRedisMetricsSource(addr, password string) *redisMetricsSource {
+	return &redisMetricsSource{rdb: redis.NewClient(redisOptions(addr, password))}
 }
 
 // loadAll scans all node:metrics:<node> keys and returns the parsed

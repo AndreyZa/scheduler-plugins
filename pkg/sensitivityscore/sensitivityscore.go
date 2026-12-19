@@ -74,6 +74,10 @@ const redisAddrEnv = "REDIS_ADDR"
 // что и у агента.
 const defaultRedisAddr = "redis.sensitivityscore-system.svc.cluster.local:6379"
 
+// redisPasswordEnv — пароль Redis (в поде — из Secret). Пусто —
+// подключение без AUTH, см. redisOptions.
+const redisPasswordEnv = "REDIS_PASSWORD"
+
 // weightsFilePath - путь к файлу с весами измерений S, тоже монтируется через
 // ConfigMap, тоже перечитывается тем же тикером. Отдельный файл, а не часть
 // node-metrics.json, чтобы менять веса (абляция) не задевая пайплайн метрик.
@@ -412,7 +416,7 @@ func newPlugin(ctx context.Context, _ runtime.Object, h fwk.Handle, name, varian
 
 	s := &SensitivityScore{
 		handle:     h,
-		redis:      newRedisMetricsSource(addr),
+		redis:      newRedisMetricsSource(addr, os.Getenv(redisPasswordEnv)),
 		name:       name,
 		variantKey: variant,
 		metrics:    make(nodeMetrics),
